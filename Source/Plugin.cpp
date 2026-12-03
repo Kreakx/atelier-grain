@@ -1,6 +1,7 @@
 ﻿// Oktoplus Synth - additive / subtractive / granular synthesizer (VST3, JUCE 8)
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_dsp/juce_dsp.h>
+#include "Engines.h"
 #include <algorithm>
 #include <BinaryData.h>
 using namespace juce;
@@ -42,7 +43,7 @@ static const PD kP[] = {
 static const char* kEqT[6] = {"e1T", "e2T", "e3T", "e4T", "e5T", "e6T"};
 static const char* kEqO[6] = {"e1O", "e2O", "e3O", "e4O", "e5O", "e6O"};
 static const char* kX[] = {"l1S", "l2S", "fT", "fSl", "fCar", "nTyp", "sMode", "l1Y", "l2Y", "bY", "pY", "dY", "leg", "tOn", "eOn", "dMode",
-  "e1T", "e1O", "e2T", "e2O", "e3T", "e3O", "e4T", "e4O", "e5T", "e5O", "e6T", "e6O"};
+  "e1T", "e1O", "e2T", "e2O", "e3T", "e3O", "e4T", "e4O", "e5T", "e5O", "e6T", "e6O", "apOn"};
 
 #include "Presets.h"
 
@@ -80,19 +81,6 @@ static void makeCycle(float* o, int n, float P, float T, float O) {
     o[i] = y; pk = jmax(pk, std::abs(y)); }
   if (pk > 0) for (int i = 0; i < n; ++i) o[i] /= pk; }
 
-using Cf = dsp::IIR::Coefficients<float>;
-static void bandCoefs(int ty, double sr, float f, float g, float q, Cf::Ptr& c1, Cf::Ptr& c2, bool& two) {
-  f = jlimit(20.f, (float) (sr * .45), f); float gf = Decibels::decibelsToGain(g); two = false;
-  switch (ty) {
-    case 0: c1 = Cf::makePeakFilter(sr, f, q, gf); break;
-    case 1: c1 = Cf::makeLowShelf(sr, f, q, gf); break;
-    case 2: c1 = Cf::makeHighShelf(sr, f, q, gf); break;
-    case 3: c1 = Cf::makeHighPass(sr, f, q); break;
-    case 4: c1 = Cf::makeHighPass(sr, f, .5412f); c2 = Cf::makeHighPass(sr, f, 1.3066f); two = true; break;
-    case 5: c1 = Cf::makeLowPass(sr, f, q); break;
-    case 6: c1 = Cf::makeLowPass(sr, f, .5412f); c2 = Cf::makeLowPass(sr, f, 1.3066f); two = true; break;
-    default: c1 = Cf::makeNotch(sr, f, q); } }
-
 static APVTS::ParameterLayout layout() {
   APVTS::ParameterLayout L;
   for (auto& p : kP)
@@ -116,6 +104,7 @@ static APVTS::ParameterLayout layout() {
   const int defT[6] = {4, 1, 0, 0, 0, 2};
   for (int b = 0; b < 6; ++b) { ch(kEqT[b], "EQ B" + String(b + 1) + " type", et, defT[b]);
     L.add(std::make_unique<AudioParameterBool>(ParameterID{kEqO[b], 1}, "EQ B" + String(b + 1) + " on", false)); }
+  L.add(std::make_unique<AudioParameterBool>(ParameterID{"apOn", 1}, "Anti-Peak limiter", true));   // V7: new identifier appended at the end
   return L;
 }
 
@@ -163,11 +152,12 @@ public:
     for (auto& o : os) { o = std::make_unique<dsp::Oversampling<float>>(1, 1, dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false); o->initProcessing((size_t) maxB); }
     osM = std::make_unique<dsp::Oversampling<float>>(2, 1, dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false); osM->initProcessing((size_t) maxB);
     for (auto& v : vs) { v = Voice(); v.ea.setSampleRate(sr); v.ef.setSampleRate(sr); }
-    stack.clear(); lastF = 261.6f; cf[0] = cf[1] = Fx(); eqSig[0] = -999.f; pumpPh = 0; pumpG = 1;
+    stack.clear(); stack.reserve(64); lastF = 261.6f; cf[0] = cf[1] = Fx(); eqSig[0] = -999.f; pumpPh = 0; pumpG = 1;
     dlSize = (int) (sr * 4.0) + 8; for (auto& d : dl) d.assign((size_t) dlSize, 0.f); dw = 0; dfl[0] = dfl[1] = 0; dCur = (float) sr * .25f;
-    for (auto& c : eq) for (auto& b : c) for (auto& f : b) f.reset();
+    for (auto& c : eq) for (auto& b : c) { b.s[0].reset(); b.s[1].reset(); }
+    lim.prepare(sr); lm.prepare(sr);
     rev.reset(); rev.setSampleRate(sr);
-    rebuild(true); setLatencySamples(roundToInt(os[0]->getLatencyInSamples() + osM->getLatencyInSamples())); }
+    rebuild(true); setLatencySamples(roundToInt(os[0]->getLatencyInSamples() + osM->getLatencyInSamples()) + lim.latency()); }
   void releaseResources() override {}
   bool isBusesLayoutSupported(const BusesLayout& l) const override { return l.getMainOutputChannelSet() == AudioChannelSet::stereo(); }
   bool acceptsMidi() const override { return true; }
@@ -182,17 +172,20 @@ public:
   void changeProgramName(int, const String&) override {}
   void setCurrentProgram(int i) override {
     cur = i;
-    for (auto* p : getParameters()) p->setValueNotifyingHost(p->getDefaultValue());
+    for (auto* p : getParameters()) if (!isGlobal(p)) p->setValueNotifyingHost(p->getDefaultValue());
     for (auto& kv : kPre[(size_t) i].v) { auto* p = apvts.getParameter(kv.first); if (p) p->setValueNotifyingHost(p->convertTo0to1(kv.second)); }
     apvts.state.setProperty("presetName", String(kPre[(size_t) i].n), nullptr); }
   String currentName() { return apvts.state.getProperty("presetName", "Initialization").toString(); }
+  static bool isGlobal(AudioProcessorParameter* p) { if (auto* w = dynamic_cast<AudioProcessorParameterWithID*>(p)) return w->paramID == "mst" || w->paramID == "apOn"; return false; }   // global parameters are never touched by presets or MAGIC
   static File presetDir() { auto d = File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("Oktoplus").getChildFile("Presets Oktoplus Synth"); d.createDirectory(); return d; }
   bool saveUser(const String& name) {
     apvts.state.setProperty("presetName", name, nullptr);
     auto f = presetDir().getChildFile(File::createLegalFileName(name) + ".xml");
     if (auto x = apvts.copyState().createXml()) return x->writeTo(f);
     return false; }
-  void loadUser(const File& f) { if (auto x = parseXML(f)) { apvts.replaceState(ValueTree::fromXml(*x)); apvts.state.setProperty("presetName", f.getFileNameWithoutExtension(), nullptr); } }
+  void loadUser(const File& f) { if (auto x = parseXML(f)) { float v1 = apvts.getParameter("mst")->getValue(), v2 = apvts.getParameter("apOn")->getValue();
+      apvts.replaceState(ValueTree::fromXml(*x)); apvts.state.setProperty("presetName", f.getFileNameWithoutExtension(), nullptr);
+      apvts.getParameter("mst")->setValueNotifyingHost(v1); apvts.getParameter("apOn")->setValueNotifyingHost(v2); } }
   void getStateInformation(MemoryBlock& b) override { if (auto x = apvts.copyState().createXml()) copyXmlToBinary(*x, b); }
   void setStateInformation(const void* d, int n) override { if (auto x = getXmlFromBinary(d, n)) apvts.replaceState(ValueTree::fromXml(*x)); }
   void copySpectrumInput(float* dst) const { int w = specW.load(); for (int i = 0; i < 4096; ++i) dst[i] = specBuf[(w + i) & 4095]; }
@@ -202,7 +195,7 @@ public:
     for (int i = 0; i < K::NP; ++i) q[i] = apvts.getRawParameterValue(kP[i].id)->load();
     auto gi = [&](const char* id) { return (int) apvts.getRawParameterValue(id)->load(); };
     sh1 = gi("l1S"); sh2 = gi("l2S"); fTy = gi("fT"); fSl = gi("fSl"); fCar = gi("fCar"); nTy = gi("nTyp"); sMd = gi("sMode"); pSy = gi("pY"); dSy = gi("dY"); dMd = gi("dMode");
-    leg = gi("leg") > 0; tOnB = gi("tOn") > 0; eqOn = gi("eOn") > 0;
+    leg = gi("leg") > 0; tOnB = gi("tOn") > 0; eqOn = gi("eOn") > 0; apB = gi("apOn") > 0;
     double bpm = 120.0, ppq = 0; bool havePpq = false;
     if (auto* ph = getPlayHead()) if (auto info = ph->getPosition()) {
       if (auto bp = info->getBpm()) bpm = *bp;
@@ -216,15 +209,18 @@ public:
     render(b, pos, n); master(b);
     int cnt = 0; for (auto& v : vs) cnt += v.on ? 1 : 0; nVoices = cnt; }
 
+  bool hasUndo() const { return !undoVals.empty(); }
+  void undoMagic() { auto ps = getParameters(); if (undoVals.size() != (size_t) ps.size()) return; for (int i = 0; i < ps.size(); ++i) if (!isGlobal(ps[(int) i])) ps[(int) i]->setValueNotifyingHost(undoVals[(size_t) i]); apvts.state.setProperty("presetName", undoName, nullptr); }
   // MAGIC: musically constrained random sound design. kind: 0 any, 1 bass, 2 lead, 3 pluck, 4 pad, 5 kick, 6 perc
   void magic(int kind) {
+    undoVals.clear(); for (auto* p : getParameters()) undoVals.push_back(p->getValue()); undoName = currentName();
     auto P = [&](const char* id, float v) { if (auto* p = apvts.getParameter(id)) p->setValueNotifyingHost(p->convertTo0to1(v)); };
     auto U = [&](float a, float b) { return a + (b - a) * rnd.nextFloat(); };
     auto LG = [&](float a, float b) { return a * std::pow(b / a, rnd.nextFloat()); };
     auto I = [&](int a, int b) { return (float) (a + rnd.nextInt(b - a + 1)); };
     auto chance = [&](float pr) { return rnd.nextFloat() < pr; };
     static const float echoT[3] = {9.f, 10.f, 12.f}, echoM[3] = {0.f, 1.f, 3.f};
-    for (auto* p : getParameters()) p->setValueNotifyingHost(p->getDefaultValue());
+    for (auto* p : getParameters()) if (!isGlobal(p)) p->setValueNotifyingHost(p->getDefaultValue());
     if (kind <= 0 || kind > 6) kind = 1 + rnd.nextInt(6);
     static const char* nm[] = {"", "Bass", "Lead", "Pluck", "Pad", "Kick", "Perc"};
     bool scream = chance(.35f); float res = U(.05f, .25f);
@@ -270,20 +266,25 @@ public:
           P("aA", .001f); P("aD", U(.1f, .5f)); P("aS", 0.f); P("aR", U(.05f, .2f)); P("nLvl", U(0.f, .3f)); P("nDec", .01f);
           P("cut", LG(2000.f, 9000.f)); P("fEnv", 0.f); echo(.2f, .4f); }
         break; }
+    if (kind >= 1 && kind <= 4) {   // controlled extra texture: OSC B, noise and LFO are used in some generations, never all at once
+      if (kind != 4 && chance(.35f)) { P("bLvl", U(.12f, .3f)); P("bSize", U(40.f, 150.f)); P("bDens", U(10.f, 40.f)); P("bSpr", U(.2f, .6f)); P("bSemi", chance(.5f) ? -12.f : 12.f); }
+      if (chance(.3f)) { P("nLvl", U(.02f, .08f)); P("nTyp", chance(.5f) ? 1.f : 0.f); P("nTone", U(-.3f, .3f)); }
+      if (kind != 4 && chance(.4f)) { P("l1R", U(.2f, 4.f)); P("l1C", U(.08f, .35f)); } }
     if (scream) res = jmin(res, .62f);          // safety: bounded resonance, bounded drive, fixed volume, output gain never boosted
-    P("res", jmin(res, .8f)); P("mst", .7f); P("sOut", 0.f);
-    ++magicCount; apvts.state.setProperty("presetName", String("Magic ") + nm[kind] + " " + String(magicCount).paddedLeft('0', 2), nullptr); }
+    P("res", jmin(res, .8f)); P("sOut", 0.f);        // the global Master volume is never touched
+    apvts.state.setProperty("presetName", String("Magic ") + nm[kind], nullptr); }
 
-  APVTS apvts; std::atomic<int> nVoices{0}; std::atomic<float> outL{0}, outR{0}, tubeLvl{0};
+  APVTS apvts; std::atomic<int> nVoices{0}; std::atomic<float> outL{0}, outR{0}, tubeLvl{0}, mPeak{-120.f}, mTp{-120.f}, mLufsS{-120.f}, mLufsI{-120.f}, mGr{0.f}; std::atomic<bool> meterReset{false};
+  std::vector<float> undoVals; String undoName;
 private:
   double fs = 44100; int maxB = 512; Voice vs[8]; std::unique_ptr<dsp::Oversampling<float>> os[8], osM;
   std::vector<int> stack; std::vector<float> sIn, sG, sAe, sL1, sL2, dl[2]; float q[K::NP] {};
   int sh1 = 0, sh2 = 0, fTy = 0, fSl = 1, fCar = 0, nTy = 0, sMd = 0, pSy = 6, dSy = 10, cur = 0, dlSize = 1, dw = 0;
-  bool leg = false, tOnB = false, eqOn = true, sOn = false, eqB[6] {}, eq2[6] {};
+  bool leg = false, tOnB = false, eqOn = true, sOn = false, apB = true, eqB[6] {};
   float rt1 = 2, rt2 = .5f, dens = 30, cP = -1, cT = -1, cO = -1, lastF = 261.6f, sinT[2048] {}, tabs[8][2048] {}, bpmNow = 120, pumpL = 1, pumpPh = 0, pumpG = 1;
   float sd = 1, sOc = 1, aTone = 1, td = 1, tb = 0, tNorm = 1, aLow = .01f, aHf = .5f, eqSig[30] {}, tubePk = 0, dCur = 12000, dfl[2] {};
   float specBuf[4096] {}; std::atomic<int> specW{0};
-  Fx cf[2]; dsp::IIR::Filter<float> eq[2][6][2]; LFO a1, a2; Random rnd; Reverb rev; float dph1 = 0, dph2 = 0, dhp[2] {}; int dMd = 0, magicCount = 0;
+  Fx cf[2]; ok::EqBand eq[2][6]; ok::Limiter lim; ok::LoudnessMeter lm; LFO a1, a2; Random rnd; Reverb rev; float dph1 = 0, dph2 = 0, dhp[2] {}; int dMd = 0, magicCount = 0;
 
   void rebuild(bool force) {
     float P = apvts.getRawParameterValue("aPart")->load(), T = apvts.getRawParameterValue("aTilt")->load(), O = apvts.getRawParameterValue("aOdd")->load();
@@ -313,7 +314,7 @@ private:
   void handle(const MidiMessage& m) {
     if (m.isNoteOn()) {
       int n = m.getNoteNumber(); float f = 440.f * std::pow(2.f, (float) (n - 69) / 12.f), vel = m.getFloatVelocity();
-      if (leg) { bool had = !stack.empty(); stack.push_back(n); Voice& v = vs[0]; v.tgt = f; if (!had || !v.on) start(v, n, f, vel); else v.note = n; }
+      if (leg) { bool had = !stack.empty(); if (stack.size() < 64) stack.push_back(n); Voice& v = vs[0]; v.tgt = f; if (!had || !v.on) start(v, n, f, vel); else v.note = n; }
       else { Voice* v = nullptr; for (auto& x : vs) if (!x.on) { v = &x; break; }
         if (!v) { v = &vs[0]; for (auto& x : vs) if (x.age > v->age) v = &x; }
         start(*v, n, f, vel); }
@@ -341,7 +342,7 @@ private:
     float nA = 1.f - std::exp(-MathConstants<float>::twoPi * 20000.f * std::pow(.01f, std::abs(tn)) / F), nDk = q[K::nDec] > .001f ? std::exp(-1.f / (q[K::nDec] * F)) : 1.f;
     float kk = q[K::res] * (fCar ? 4.3f : 4.1f), drv = 1.f + q[K::fDrv] * 9.f, comp = (1.f + q[K::fBass] * kk) * drv;
     int ty = jlimit(0, 3, fTy), sl = fSl > 0 ? 1 : 0; const float* mix = kMix[ty][sl];
-    float oc = kOut[fCar ? 1 : 0][ty][sl] / std::sqrt(1.f + q[K::fDrv] * 3.f); const float fcMax = .42f * F;
+    float oc = kOut[fCar ? 1 : 0][ty][sl] / std::sqrt(1.f + q[K::fDrv] * 3.f); const float fcMax = .42f * F, rampLen = q[K::aA] < .003f ? .0015f * F : 0.f;   // 1.5 ms anti-click ramp only for very short attacks
     float *l1 = sL1.data(), *l2 = sL2.data(), *in = sIn.data(), *gg = sG.data(), *ae = sAe.data();
     for (int i = 0; i < len; ++i) { l1[i] = lfo(a1, rt1, sh1); l2[i] = lfo(a2, rt2, sh2); }
     for (int vi = 0; vi < 8; ++vi) {
@@ -382,7 +383,7 @@ private:
       auto up = os[vi]->processSamplesUp(blk); float* u = up.getChannelPointer(0);
       for (int j = 0; j < 2 * len; ++j) u[j] = v.lad.run(u[j], gg[j >> 1], kk, fCar, mix) * oc;
       os[vi]->processSamplesDown(blk);
-      for (int i = 0; i < len; ++i) { float y = in[i] * ae[i] * v.vel * (1.f - q[K::l2A] * (.5f + .5f * l2[i])) * .5f; L[i] += y; R[i] += y; }
+      for (int i = 0; i < len; ++i) { float rg = rampLen > 0.f ? jmin(1.f, (v.age - (float) (len - 1 - i)) / rampLen) : 1.f; float y = in[i] * ae[i] * v.vel * rg * (1.f - q[K::l2A] * (.5f + .5f * l2[i])) * .5f; L[i] += y; R[i] += y; }
       if (!v.ea.isActive()) v.on = false; } }
 
   // ---------- output stage : saturation, tube preamp, pump, EQ, echo, reverb, volume ----------
@@ -410,10 +411,8 @@ private:
     for (int i = 0; i < 30; ++i) if (sig[i] != eqSig[i]) ch = true;
     if (!ch) return;
     for (int i = 0; i < 30; ++i) eqSig[i] = sig[i];
-    for (int bnd = 0; bnd < 6; ++bnd) {
-      Cf::Ptr c1, c2; bool two = false; bandCoefs((int) sig[bnd * 5 + 3], fs, sig[bnd * 5], sig[bnd * 5 + 1], sig[bnd * 5 + 2], c1, c2, two);
-      eqB[bnd] = sig[bnd * 5 + 4] > .5f; eq2[bnd] = two;
-      for (int c = 0; c < 2; ++c) { eq[c][bnd][0].coefficients = c1; if (two) eq[c][bnd][1].coefficients = c2; } } }
+    for (int bnd = 0; bnd < 6; ++bnd) { eqB[bnd] = sig[bnd * 5 + 4] > .5f;      // fixed-size biquads: no allocation in the audio thread
+      for (int c = 0; c < 2; ++c) eq[c][bnd].set((int) sig[bnd * 5 + 3], fs, sig[bnd * 5], sig[bnd * 5 + 1], sig[bnd * 5 + 2]); } }
   void master(AudioBuffer<float>& b) {
     int n = b.getNumSamples(); if (n <= 0) return; dsp::AudioBlock<float> all(b); float F = (float) fs;
     for (int pos = 0; pos < n; pos += maxB) {
@@ -430,7 +429,7 @@ private:
       pumpPh += dp; if (pumpPh >= 1.f) pumpPh -= 1.f; }
     // parametric EQ (6 bands)
     if (eqOn) for (int c = 0; c < 2; ++c) { float* d = b.getWritePointer(c);
-      for (int i = 0; i < n; ++i) { float x = d[i]; for (int bnd = 0; bnd < 6; ++bnd) if (eqB[bnd]) { x = eq[c][bnd][0].processSample(x); if (eq2[bnd]) x = eq[c][bnd][1].processSample(x); } d[i] = x; } }
+      for (int i = 0; i < n; ++i) { float x = d[i]; for (int bnd = 0; bnd < 6; ++bnd) if (eqB[bnd]) x = eq[c][bnd].process(x); d[i] = x; } }
     // echo (tempo-synced) - 6 modes: Stereo, Ping-Pong, Mono, Tape, Dub, Multi-Tap
     float fb = q[K::dFb], mixD = q[K::dMix], aT = 1.f - std::exp(-MathConstants<float>::twoPi * 500.f * std::pow(32.f, q[K::dTone]) / F);
     float aH = 1.f - std::exp(-MathConstants<float>::twoPi * 180.f / F), sm = dMd == 4 ? .0004f : .002f, hiDs = (float) dlSize - 4.f;
@@ -450,16 +449,20 @@ private:
       dfl[0] += aT * (fL - dfl[0]); dfl[1] += aT * (fR - dfl[1]); float gL = dfl[0], gR = dfl[1];
       if (dMd == 4) { dhp[0] += aH * (gL - dhp[0]); dhp[1] += aH * (gR - dhp[1]); gL -= dhp[0]; gR -= dhp[1]; }
       if (dMd == 3 || dMd == 4) { gL = ft(gL * 1.7f) * .6f; gR = ft(gR * 1.7f) * .6f; }
-      float inL = L[i], inR = R[i]; if (dMd == 2) inL = inR = .5f * (inL + inR);
+      float inL = L[i], inR = R[i]; if (dMd == 2) inL = inR = .5f * (inL + inR); else if (dMd == 1) { inL = .5f * (inL + inR); inR = 0.f; }   // Ping-Pong: input enters the left line only
       dl[0][(size_t) dw] = ft(inL + gL * fb); dl[1][(size_t) dw] = ft(inR + gR * fb);
       L[i] += oL * mixD; R[i] += oR * mixD; dw = (dw + 1) % dlSize; }
     // reverb
-    if (q[K::rMix] > .001f) { Reverb::Parameters rp; rp.roomSize = q[K::rSize]; rp.damping = q[K::rDamp]; rp.wetLevel = q[K::rMix] * .4f; rp.dryLevel = 1.f; rp.width = 1.f; rp.freezeMode = 0.f;
+    if (q[K::rMix] > .001f) { Reverb::Parameters rp; rp.roomSize = q[K::rSize]; rp.damping = q[K::rDamp]; rp.wetLevel = q[K::rMix] * .4f; rp.dryLevel = 1.f - .5f * q[K::rMix];   // dry level compensated: the global level no longer rises with Mix rp.width = 1.f; rp.freezeMode = 0.f;
       rev.setParameters(rp); rev.processStereo(L, R, n); }
     b.applyGain(q[K::mst]);
-    for (int c = 0; c < 2; ++c) { float* d = b.getWritePointer(c);
-      for (int i = 0; i < n; ++i) { float x = d[i]; if (!std::isfinite(x)) x = 0.f; float a = std::abs(x);
-        if (a > .85f) { float y = .85f + .15f * std::tanh((a - .85f) / .15f); x = x < 0.f ? -y : y; } d[i] = x; } }
+    if (meterReset.exchange(false)) lm.reset();
+    auto guard = [](float x) { float a = std::abs(x); if (a > .85f) { float y = .85f + .15f * std::tanh((a - .85f) / .15f); return x < 0.f ? -y : y; } return x; };
+    for (int i = 0; i < n; ++i) {
+      float l = L[i], r = R[i]; if (!std::isfinite(l)) l = 0.f; if (!std::isfinite(r)) r = 0.f;
+      lim.process(l, r, apB);                      // Anti-Peak: lookahead limiter, -6 dBFS ceiling, transparent when off
+      l = guard(l); r = guard(r); L[i] = l; R[i] = r; lm.process(l, r); }
+    mPeak.store(lm.peakDb()); mTp.store(lm.tpDb()); mLufsS.store(lm.lufsS); mLufsI.store(lm.lufsI); mGr.store(20.f * std::log10(std::max(1e-4f, lim.lastGr)));
     outL.store(b.getMagnitude(0, 0, n)); outR.store(b.getMagnitude(1, 0, n));
     int w = specW.load(); for (int i = 0; i < n; ++i) specBuf[(w + i) & 4095] = .5f * (L[i] + R[i]); specW.store((w + n) & 4095); }
 };
@@ -519,7 +522,6 @@ struct Dark : LookAndFeel_V4 {
     bool big = (bool) s.getProperties().getWithDefault("big", false); const Image& img = big ? knobL : knobS; int fr = big ? 119 : 100;
     if (!img.isValid()) return;
     int n = img.getHeight() / fr, idx = jlimit(0, n - 1, (int) std::round(pos * (float) (n - 1))); float d = big ? 80.f : 62.f, cx = (float) x + (float) w * .5f, cy = (float) y + (float) h * .5f;
-    for (int i = 5; i >= 1; --i) { float e = (float) i * 1.5f; g.setColour(Colours::black.withAlpha(.08f)); g.fillEllipse(cx - d * .32f - e, cy - d * .32f + 5.f - e * .3f, d * .64f + 2 * e, d * .64f + 2 * e); }   // soft drop shadow (+5 px)
     g.setImageResamplingQuality(Graphics::highResamplingQuality);
     g.drawImage(img, (int) (cx - d * .5f), (int) (cy - d * .5f), (int) d, (int) d, 0, idx * fr, fr, fr); }
 
@@ -635,9 +637,7 @@ class EqDisplay : public Component, private Timer {
   bool isOn(int b) const { return P(kEqO[b]) > .5f; }
   int typeOf(int b) const { return (int) P(kEqT[b]); }
   int hit(Point<float> p) const { for (int b = 5; b >= 0; --b) if (isOn(b)) { float x = f2x(P(idF(b))), y = typeOf(b) <= 2 ? g2y(P(idG(b))) : g2y(0.f); if (p.getDistanceFrom({x, y}) < 12.f) return b; } return -1; }
-  double mag(int b, double f) const {
-    Cf::Ptr c1, c2; bool two = false; bandCoefs(typeOf(b), 48000.0, P(idF(b)), P(idG(b)), P(idQ(b)), c1, c2, two);
-    double m = c1->getMagnitudeForFrequency(f, 48000.0); if (two) m *= c2->getMagnitudeForFrequency(f, 48000.0); return m; }
+  double mag(int b, double f) const { ok::EqBand eb; eb.set(typeOf(b), 48000.0, P(idF(b)), P(idG(b)), P(idQ(b))); return eb.mag(f, 48000.0); }
 public:
   std::function<void(int)> onSelect;
   EqDisplay(Proc& p) : pr(p) { startTimerHz(30); }
@@ -719,6 +719,7 @@ public:
 // ---- output level meter ----
 class MeterView : public Component, private Timer {
   Proc& pr; float dl = -90, dr = -90, pl = -90, pr2 = -90;
+  static String db(float v) { return v <= -119.f ? String("--") : String(v, 1); }
 public:
   MeterView(Proc& p) : pr(p) { startTimerHz(30); }
   void timerCallback() override {
@@ -727,14 +728,23 @@ public:
   void paint(Graphics& g) override {
     auto b = getLocalBounds().toFloat(); g.setGradientFill(ColourGradient(Colour(0xff15181b), 0, 0, Colour(0xff0a0b0d), 0, b.getHeight(), false)); g.fillRoundedRectangle(b, 8.f);
     g.setColour(Colour(0xff000000)); g.drawRoundedRectangle(b.reduced(.5f), 8.f, 1.2f);
-    auto bar = [&](float y, float db, float pk, const char* nm) {
-      float x0 = 28.f, w = b.getWidth() - 40.f, h = 22.f; g.setColour(Colour(0xff060708)); g.fillRoundedRectangle(x0, y, w, h, 3.f);
-      float v = jlimit(0.f, 1.f, (db + 60.f) / 60.f); g.setGradientFill(ColourGradient(Colour(0xff35d06b), x0, 0, Colour(0xffff4b3a), x0 + w, 0, false)); g.fillRoundedRectangle(x0, y, w * v, h, 3.f);
+    float x0 = 22.f, w = b.getWidth() - 32.f;
+    auto bar = [&](float y, float dbv, float pk, const char* nm) {
+      float h = 13.f; g.setColour(Colour(0xff060708)); g.fillRoundedRectangle(x0, y, w, h, 3.f);
+      float v = jlimit(0.f, 1.f, (dbv + 60.f) / 60.f); g.setGradientFill(ColourGradient(Colour(0xff35d06b), x0, 0, Colour(0xffff4b3a), x0 + w, 0, false)); g.fillRoundedRectangle(x0, y, w * v, h, 3.f);
       g.setColour(Colours::white); g.fillRect(x0 + w * jlimit(0.f, 1.f, (pk + 60.f) / 60.f) - 1.f, y, 2.f, h);
-      g.setColour(Colour(0xffc9ced3)); g.setFont(13.f); g.drawText(nm, 6, (int) y, 20, (int) h, Justification::centred); };
-    bar(26.f, dl, pl, "L"); bar(58.f, dr, pr2, "R");
-    g.setColour(Colour(0xff8f969c)); g.setFont(10.f);
-    for (float d : {-48.f, -24.f, -12.f, -6.f, 0.f}) { float x = 28.f + (b.getWidth() - 40.f) * (d + 60.f) / 60.f; g.drawVerticalLine((int) x, 86.f, 92.f); g.drawText(String((int) d), (int) x - 14, 92, 28, 12, Justification::centred); } } };
+      g.setColour(Colour(0xffc9ced3)); g.setFont(12.f); g.drawText(nm, 4, (int) y, 16, (int) h, Justification::centred); };
+    bar(8.f, dl, pl, "L"); bar(25.f, dr, pr2, "R");
+    g.setColour(Colour(0xff8f969c)); g.setFont(9.f);
+    for (float d : {-48.f, -24.f, -12.f, -6.f, 0.f}) { float x = x0 + w * (d + 60.f) / 60.f; g.drawVerticalLine((int) x, 39.f, 43.f); g.drawText(String((int) d), (int) x - 12, 42, 24, 10, Justification::centred); }
+    float gr = pr.mGr.load(); g.setFont(11.f); g.setColour(Colour(0xffc9ced3));
+    g.drawText("PEAK " + db(pr.mPeak.load()) + " dBFS   TP " + db(pr.mTp.load()) + " dBTP", 8, 54, (int) b.getWidth() - 16, 13, Justification::left);
+    g.drawText("LUFS-S " + db(pr.mLufsS.load()) + "   LUFS-I " + db(pr.mLufsI.load()), 8, 67, (int) b.getWidth() - 70, 13, Justification::left);
+    g.setColour(gr < -.05f ? Colour(0xffff9a3c) : Colour(0xff6b737a)); g.drawText("GR " + String(gr, 1), (int) b.getWidth() - 62, 67, 56, 13, Justification::right);
+    float li = jlimit(0.f, 1.f, (pr.mLufsI.load() + 30.f) / 30.f), y = 83.f;                       // integrated loudness against the -9 LUFS indicative target
+    g.setColour(Colour(0xff060708)); g.fillRoundedRectangle(x0 - 14.f, y, w + 14.f, 6.f, 2.f);
+    g.setColour(Colour(0xff3b82f6)); g.fillRoundedRectangle(x0 - 14.f, y, (w + 14.f) * li, 6.f, 2.f);
+    g.setColour(Colours::white); g.fillRect(x0 - 14.f + (w + 14.f) * (21.f / 30.f) - 1.f, y - 2.f, 2.f, 10.f); } };
 
 struct SaveCb : ModalComponentManager::Callback { std::function<void(int)> f; void modalStateFinished(int r) override { if (f) f(r); } };
 
@@ -765,6 +775,7 @@ private:
   std::vector<const char*> ids; std::atomic<int> last{-1}; std::unique_ptr<ScreenView> screen; std::unique_ptr<EqDisplay> eqd; std::unique_ptr<TubeView> tube; std::unique_ptr<MeterView> meter;
   Image bg, logo, chassisImg, woodT, woodB; bool voiceLit = false;
   int selBand = 0; TextButton bandBtn[6]; Knob kF, kG, kQ; Label lF, lG, lQ; ComboBox bType; ToggleButton bOn{"Band on"}, eqAct{"EQ active"};
+  TextButton resetBtn{"RESET"}, undoBtn{"UNDO"}; ToggleButton apBtn{"Anti-Peak"}; std::unique_ptr<APVTS::ButtonAttachment> aAp;
   std::unique_ptr<APVTS::SliderAttachment> aF, aG, aQ; std::unique_ptr<APVTS::ComboBoxAttachment> aT; std::unique_ptr<APVTS::ButtonAttachment> aO, aA;
 
   void timerCallback() override { bool l = pr.nVoices.load() > 0; if (l != voiceLit) { voiceLit = l; repaint(180, 84 + TB, 160, 30); } }
@@ -852,15 +863,19 @@ public:
     magicType.addItemList(StringArray{"Any", "Bass", "Lead", "Pluck", "Pad", "Kick", "Perc"}, 1); magicType.setSelectedId(1, dontSendNotification);
     magicBtn.setColour(TextButton::buttonColourId, Colour(0xff3a2514)); magicBtn.setColour(TextButton::textColourOffId, Colour(0xffff9a3c));
     magicBtn.onClick = [this] { pr.magic(magicType.getSelectedId() - 1); refreshPresets(); };
+    undoBtn.onClick = [this] { pr.undoMagic(); refreshPresets(); };
+    resetBtn.onClick = [this] { pr.meterReset = true; };
+    aAp = std::make_unique<APVTS::ButtonAttachment>(pr.apvts, "apOn", apBtn);
     save.onClick = [this] {
       auto* aw = new AlertWindow("Save preset", "Preset name:", MessageBoxIconType::NoIcon);
       aw->addTextEditor("name", pr.currentName()); aw->addButton("Save", 1, KeyPress(KeyPress::returnKey)); aw->addButton("Cancel", 0, KeyPress(KeyPress::escapeKey));
       auto* cb = new SaveCb(); Component::SafePointer<Panel> ed(this); Component::SafePointer<AlertWindow> sp(aw);
       cb->f = [ed, sp](int r) { if (r == 1 && ed != nullptr && sp != nullptr) { auto n = sp->getTextEditorContents("name").trim(); if (n.isNotEmpty()) { ed->pr.saveUser(n); ed->refreshPresets(); } } };
       aw->enterModalState(true, cb, true); };
-    addAndMakeVisible(pre); addAndMakeVisible(prev); addAndMakeVisible(next); addAndMakeVisible(save); addAndMakeVisible(magicBtn); addAndMakeVisible(magicType);
+    addAndMakeVisible(pre); addAndMakeVisible(prev); addAndMakeVisible(next); addAndMakeVisible(save); addAndMakeVisible(magicBtn); addAndMakeVisible(magicType); addAndMakeVisible(undoBtn);
     screen = std::make_unique<ScreenView>(pr, last, ids); addAndMakeVisible(*screen);
     tube = std::make_unique<TubeView>(pr); addAndMakeVisible(*tube); meter = std::make_unique<MeterView>(pr); addAndMakeVisible(*meter);
+    addAndMakeVisible(apBtn); addAndMakeVisible(resetBtn); apBtn.toFront(false); resetBtn.toFront(false);
     eqd = std::make_unique<EqDisplay>(pr); eqd->onSelect = [this](int b) { selectBand(b); }; addAndMakeVisible(*eqd);
     for (int i = 0; i < 6; ++i) { bandBtn[i].setButtonText(String(i + 1)); bandBtn[i].setClickingTogglesState(false); bandBtn[i].onClick = [this, i] { selectBand(i); }; addAndMakeVisible(bandBtn[i]); }
     for (auto* k : {&kF, &kG, &kQ}) { k->setRotaryParameters(MathConstants<float>::pi * 1.2f, MathConstants<float>::pi * 2.8f, true); k->setTextBoxStyle(Slider::TextBoxBelow, false, CW - 6, 16); addAndMakeVisible(*k); }
@@ -888,7 +903,7 @@ public:
     bg = Image(Image::RGB, getWidth(), getHeight(), true); { Graphics g(bg); background(g, getWidth(), getHeight()); }
     screen->setBounds(520, 12 + TB, 560, 104);
     prev.setBounds(1130, 34 + TB, 30, 28); pre.setBounds(1164, 34 + TB, 260, 28); next.setBounds(1428, 34 + TB, 30, 28);
-    save.setBounds(1130, 72 + TB, 100, 28); magicBtn.setBounds(1238, 72 + TB, 110, 28); magicType.setBounds(1356, 72 + TB, 102, 28);
+    save.setBounds(1130, 72 + TB, 100, 28); magicBtn.setBounds(1238, 72 + TB, 110, 28); magicType.setBounds(1356, 72 + TB, 102, 28); undoBtn.setBounds(1466, 72 + TB, 72, 28);
     static const char* rows[6][4] = {{"OSC A (ADDITIVE)", "OSC B (GRANULAR)", "NOISE", nullptr}, {"FILTER", "FILTER ENV", "AMP ENV", nullptr}, {"LFO 1", "LFO 2", "GLOBAL", "OUTPUT"},
                                      {"SATURATION", "TUBE PREAMP", "PUMP", nullptr}, {"EQ", nullptr, nullptr, nullptr}, {"ECHO", "REVERB", nullptr, nullptr}};
     int y = 142 + TB;
@@ -899,7 +914,7 @@ public:
           if (c.s) c.s->setBounds(bx, by + 16, CW, CH - 16); else c.main()->setBounds(bx + 4, by + 46, CW - 8, 26); }
         int ex = x + 6 + n * CW;
         if (s.title == "TUBE PREAMP") tube->setBounds(ex + 4, y + 30, 3 * CW - 2, CH - 4);
-        if (s.title == "OUTPUT") meter->setBounds(x + 8, y + 30, 3 * CW - 6, CH - 4);
+        if (s.title == "OUTPUT") { meter->setBounds(x + 8, y + 30, 3 * CW - 6, CH - 4); apBtn.setBounds(x + 12, y + 30 + 91, 118, 22); resetBtn.setBounds(x + 8 + 3 * CW - 6 - 86, y + 30 + 91, 80, 22); }
         if (s.title == "EQ") { eqd->setBounds(x + 8, y + 30, EQW, EQH - 4); int px = x + 8 + EQW + 16;
           for (int i = 0; i < 6; ++i) bandBtn[i].setBounds(px + i * 44, y + 30, 40, 26);
           lF.setBounds(px, y + 62, CW, 16); lG.setBounds(px + CW, y + 62, CW, 16); lQ.setBounds(px + 2 * CW, y + 62, CW, 16);
