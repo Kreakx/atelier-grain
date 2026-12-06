@@ -1,26 +1,19 @@
-# Oktoplus Synth V7 (version intermediaire)
+# Oktoplus Synth V7.2 (V7 + skin "Starship" + melange equal-power reverb / echo)
 
-## Compiler (comme pour les versions precedentes, via GitHub)
-1. Extraire le zip. Sur le depot `atelier-grain` : Add file > Upload files.
-2. Glisser **CMakeLists.txt**, le dossier **Source** (contient Plugin.cpp, Presets.h, Engines.h et le dossier `deferred`) et le dossier **Assets**. Commit changes.
-3. Onglet Actions : attendre la coche verte, telecharger l'artefact `AtelierGrain-VST3-Windows`.
-4. Copier le dossier `Oktoplus Synth.vst3` dans `C:\Program Files\Common Files\VST3` (Zrythm ou Ableton fermes), puis relancer l'analyse des plugins.
-Le fichier `.github/workflows/build.yml` du depot reste inchange.
+## Compiler (via GitHub)
+1. Extraire le zip. Sur le depot `atelier-grain` : Add file > Upload files, puis glisser **CMakeLists.txt**, le dossier **Source** et le dossier **Assets**. Commit changes.
+2. Onglet Actions : attendre la coche verte, telecharger l'artefact `AtelierGrain-VST3-Windows`.
+3. Fermer Ableton. SUPPRIMER toutes les anciennes copies de `Oktoplus Synth.vst3` (dossier `C:\Program Files\Common Files\VST3` et tout dossier VST3 personnalise declare dans Ableton), puis copier le nouveau dossier.
+4. Rouvrir Ableton et relancer l'analyse des plugins.
 
-## Operationnel dans la V7 (integre dans le code)
-- Anti-Peak : limiteur a anticipation (lookahead), plafond fixe -6 dBFS, detection inter-echantillons, lissage du gain, latence ajoutee a la latence declaree, interrupteur ON/OFF (nouvel identifiant `apOn`, actif par defaut).
-- Analyseur de sortie : Peak, True Peak, LUFS Short-Term (3 s), LUFS Integrated (BS.1770, gating), reduction de gain, repere -9 LUFS (indicatif seulement, aucun gain automatique), bouton RESET.
-- EQ : biquads a tableaux fixes (plus d'allocation dans le thread audio) ; en Low Cut 24 et High Cut 24 le Q est la resonance.
-- ECHO Ping-Pong : l'entree n'alimente que la ligne gauche, les repetitions rebondissent gauche / droite.
-- REVERB Mix : niveau sec compense (loi provisoire, non mesuree).
-- Anti-click : rampe de 1,5 ms seulement pour les attaques inferieures a 3 ms.
-- MAGIC : plus de numerotation, le Volume Master n'est jamais modifie, plus de diversite (OSC B, bruit, LFO), bouton UNDO.
-- Presets : le Volume Master et Anti-Peak (parametres globaux) ne sont pas modifies par un changement de preset.
-- Pile des notes legato sans allocation. Skins de boutons : plus aucun effet dessine par le code (fichiers inchanges).
-- Identifiants : 103 historiques inchanges + 1 ajoute en fin de liste (`apOn`). 50 presets d'usine inchanges.
+## Verifier que c'est bien la nouvelle version
+En bas a gauche de la fenetre du plugin, une petite etiquette grise indique **V7.2 STARSHIP**. Si elle n'apparait pas, Ableton charge encore une ancienne copie du plugin.
 
-## Reporte (non integre, aucun code a moitie integre)
-Interrupteurs de bypass par module, Pitch Env independant, bruit Green, mode Tape, Pump (Attack, ON/OFF, declenchement), REVERB (Time, modes, Shimmer, presets), ANALOG CIRCUIT, onglets SYNTH / ARP, arpegiateur et lanes de modulation (moteurs developpes et testes dans `Source/deferred/EnginesNext.h`, non compiles), flancs bois et aluminium, contours colores, LEDs, section Output verticale, format de preset versionne, presets Kick / Snare et ARP, skins a taille native.
+## Contenu
+- Skin Starship : fond blanc casse / gris clair, modules gris tres fonce a coins arrondis avec pastille et onglet orange, bandes orange en haut et en bas, plaque d'identification "OKTOPLUS" en bas, logo officiel sur plaque sombre, ecrans a liseré orange, courbes OSC / FILTER / AMP ENV / EQ en orange `0xffff8a2a`, lampes en verre clair avec filament orange.
+- Melange reverb et echo : crossfade a puissance constante (cos / sin), demande explicite.
+- Inchange : knobs (images d'origine), faders, identifiants de parametres, presets, Anti-Peak, analyseur, EQ, MAGIC / UNDO.
+- Plus aucune texture (chassis.jpg et bois supprimes du projet).
 
 ## Non verifie
-Compilation Windows (a faire via GitHub), chargement dans Zrythm et Ableton, ecoute, consommation CPU, loi de mixage de la reverb.
+Rendu reel a l'ecran, compilation Windows (GitHub), ecoute (niveaux de reverb et d'echo changes), CPU.
