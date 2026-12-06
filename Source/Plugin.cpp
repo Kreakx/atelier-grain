@@ -431,7 +431,8 @@ private:
     if (eqOn) for (int c = 0; c < 2; ++c) { float* d = b.getWritePointer(c);
       for (int i = 0; i < n; ++i) { float x = d[i]; for (int bnd = 0; bnd < 6; ++bnd) if (eqB[bnd]) x = eq[c][bnd].process(x); d[i] = x; } }
     // echo (tempo-synced) - 6 modes: Stereo, Ping-Pong, Mono, Tape, Dub, Multi-Tap
-    float fb = q[K::dFb], mixD = q[K::dMix], aT = 1.f - std::exp(-MathConstants<float>::twoPi * 500.f * std::pow(32.f, q[K::dTone]) / F);
+    float echoDryGain = std::cos(mixD * MathConstants<float>::halfPi);
+    float echoWetGain = std::sin(mixD * MathConstants<float>::halfPi);
     float aH = 1.f - std::exp(-MathConstants<float>::twoPi * 180.f / F), sm = dMd == 4 ? .0004f : .002f, hiDs = (float) dlSize - 4.f;
     float dTgt = jlimit(64.f, hiDs - 200.f, 60.f / jmax(bpmNow, 20.f) * beatsOf(dSy + 1) * F);
     auto rdl = [&](int c, float ds) { float rp = (float) dw - ds; while (rp < 0.f) rp += (float) dlSize; int i0 = (int) rp, i1 = (i0 + 1) % dlSize; float fr = rp - (float) i0;
@@ -450,7 +451,8 @@ private:
       if (dMd == 4) { dhp[0] += aH * (gL - dhp[0]); dhp[1] += aH * (gR - dhp[1]); gL -= dhp[0]; gR -= dhp[1]; }
       if (dMd == 3 || dMd == 4) { gL = ft(gL * 1.7f) * .6f; gR = ft(gR * 1.7f) * .6f; }
       float inL = L[i], inR = R[i]; if (dMd == 2) inL = inR = .5f * (inL + inR); else if (dMd == 1) { inL = .5f * (inL + inR); inR = 0.f; }   // Ping-Pong: input enters the left line only
-      dl[0][(size_t) dw] = ft(inL + gL * fb); dl[1][(size_t) dw] = ft(inR + gR * fb);
+      dl[0][(size_t) dw] = jlimit(-1.5f, 1.5f, inL + gL * fb); 
+      dl[1][(size_t) dw] = jlimit(-1.5f, 1.5f, inR + gR * fb);
       L[i] += oL * mixD; R[i] += oR * mixD; dw = (dw + 1) % dlSize; }
     // reverb
     if (q[K::rMix] > .001f) { Reverb::Parameters rp; rp.roomSize = q[K::rSize]; rp.damping = q[K::rDamp]; rp.wetLevel = q[K::rMix] * .4f; rp.dryLevel = 1.f - .5f * q[K::rMix];   // dry level compensated: the global level no longer rises with Mix rp.width = 1.f; rp.freezeMode = 0.f;
@@ -636,7 +638,7 @@ class EqDisplay : public Component, private Timer {
   static const char* idQ(int b) { static const char* a[6] = {"e1Q", "e2Q", "e3Q", "e4Q", "e5Q", "e6Q"}; return a[b]; }
   bool isOn(int b) const { return P(kEqO[b]) > .5f; }
   int typeOf(int b) const { return (int) P(kEqT[b]); }
-  int hit(Point<float> p) const { for (int b = 5; b >= 0; --b) if (isOn(b)) { float x = f2x(P(idF(b))), y = typeOf(b) <= 2 ? g2y(P(idG(b))) : g2y(0.f); if (p.getDistanceFrom({x, y}) < 12.f) return b; } return -1; }
+  int hit(Point<float> p) const { for (int b = 5; b >= 0; --b) if (isOn(b)) { float x = f2x(P(idF(b))), y = typeOf(b) <= 2 ? g2y(P(idG(b))) : g2y(0.f); if (p.getDistanceFrom({x, y}) < 8.f) return b; } return -1; }
   double mag(int b, double f) const { ok::EqBand eb; eb.set(typeOf(b), 48000.0, P(idF(b)), P(idG(b)), P(idQ(b))); return eb.mag(f, 48000.0); }
 public:
   std::function<void(int)> onSelect;
