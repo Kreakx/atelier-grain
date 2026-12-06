@@ -237,7 +237,7 @@ public:
     dlSize = (int) (sr * 4.0) + 8; for (auto& d : dl) d.assign((size_t) dlSize, 0.f); dw = 0; dfl[0] = dfl[1] = 0; dCur = (float) sr * .25f;
     for (auto& c : eq) for (auto& b : c) { b.s[0].reset(); b.s[1].reset(); }
     lim.prepare(sr); lm.prepare(sr);
-    rev.reset(); rev.setSampleRate(sr);
+    rev.prepare(sr);
     rebuild(true); setLatencySamples(roundToInt(os[0]->getLatencyInSamples() + osM->getLatencyInSamples()) + lim.latency()); }
   void releaseResources() override {}
   bool isBusesLayoutSupported(const BusesLayout& l) const override { return l.getMainOutputChannelSet() == AudioChannelSet::stereo(); }
@@ -365,7 +365,7 @@ private:
   float rt1 = 2, rt2 = .5f, dens = 30, cP = -1, cT = -1, cO = -1, lastF = 261.6f, sinT[2048] {}, tabs[8][2048] {}, bpmNow = 120, pumpL = 1, pumpPh = 0, pumpG = 1;
   float sd = 1, sOc = 1, aTone = 1, td = 1, tb = 0, tNorm = 1, aLow = .01f, aHf = .5f, eqSig[30] {}, tubePk = 0, dCur = 12000, dfl[2] {};
   float specBuf[4096] {}; std::atomic<int> specW{0};
-  Fx cf[2]; ok::EqBand eq[2][6]; ok::Limiter lim; ok::LoudnessMeter lm; LFO a1, a2; Random rnd; Reverb rev; float dph1 = 0, dph2 = 0, dhp[2] {}; int dMd = 0, magicCount = 0;
+  Fx cf[2]; ok::EqBand eq[2][6]; ok::Limiter lim; ok::LoudnessMeter lm; LFO a1, a2; Random rnd; FdnReverb rev; float dph1 = 0, dph2 = 0, dhp[2] {}; int dMd = 0, magicCount = 0;
 
   void rebuild(bool force) {
     float P = apvts.getRawParameterValue("aPart")->load(), T = apvts.getRawParameterValue("aTilt")->load(), O = apvts.getRawParameterValue("aOdd")->load();
