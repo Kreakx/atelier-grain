@@ -140,6 +140,87 @@ struct Voice { bool on = false, gate = false; int note = -1;
 struct LFO { float ph = 0, sh = 0; };
 struct Fx { float lp = 0, d1x = 0, d1y = 0, d2x = 0, d2y = 0, tl = 0, th = 0; };
 
+// --- Nouvelle Réverbération FDN (Feedback Delay Network) ---
+class FdnReverb {
+public:
+    void prepare(double sampleRate) {
+        fs = sampleRate;
+        size = 0.5f; damp = 0.5f;
+        // Longueurs de délais premières pour un maximum de diffusion
+        int baseDelays[8] = { 1433, 1601, 1867, 2053, 2251, 2399, 2711, 2903 };
+        float scale = (float)(fs / 44100.0);
+        for (int i = 0; i < 8; ++i) {
+            dl[i].assign((size_t)(baseDelays[i] * scale) + 4, 0.0f);
+            lp[i] = 0.0f;
+            idx[i] = 0;
+        }
+        for (int i = 0; i < 8; ++i) {
+            lfoPhase[i] = (float)i * 0.125f;
+            lfoInc[i] = 0.00002f + (float)i * 0.000005f; // LFO lent pour éviter le métallique
+        }
+    }
+
+    void process(float* L, float* R, int numSamples) {
+        float dampCoef = 0.1f + damp * 0.85f;
+        float modDepth = 5.0f * (float)(fs / 44100.0);
+
+        for (int n = 0; n < numSamples; ++n) {
+            float inMono = (L[n] + R[n]) * 0.5f;
+            float outMono = 0.0f;
+            float outs[8];
+
+            // Lecture des délais avec modulation LFO
+            for (int i = 0; i < 8; ++i) {
+                lfoPhase[i] += lfoInc[i];
+                if (lfoPhase[i] > 1.0f) lfoPhase[i] -= 1.0f;
+                float mod = std::sin(lfoPhase[i] * MathConstants<float>::twoPi) * modDepth;
+                
+                float readPos = (float)idx[i] - (float)(dl[i].size() - 4) * size - mod;
+                while (readPos < 0.0f) readPos += (float)dl[i].size();
+                int i0 = (int)readPos; int i1 = (i0 + 1) % dl[i].size();
+                float frac = readPos - (float)i0;
+                outs[i] = dl[i][(size_t)i0] * (1.0f - frac) + dl[i][(size_t)i1] * frac;
+                
+                // Filtre passe-bas (Damping)
+                lp[i] += (outs[i] - lp[i]) * dampCoef;
+                outs[i] = lp[i];
+                outMono += outs[i];
+            }
+
+            // Matrice de rotation Hadamard (mixage des 8 voies)
+            float h[8];
+            h[0] = (outs[0] + outs[1] + outs[2] + outs[3] + outs[4] + outs[5] + outs[6] + outs[7]) * 0.353553f;
+            h[1] = (outs[0] - outs[1] + outs[2] - outs[3] + outs[4] - outs[5] + outs[6] - outs[7]) * 0.353553f;
+            h[2] = (outs[0] + outs[1] - outs[2] - outs[3] + outs[4] + outs[5] - outs[6] - outs[7]) * 0.353553f;
+            h[3] = (outs[0] - outs[1] - outs[2] + outs[3] + outs[4] - outs[5] - outs[6] + outs[7]) * 0.353553f;
+            h[4] = (outs[0] + outs[1] + outs[2] + outs[3] - outs[4] - outs[5] - outs[6] - outs[7]) * 0.353553f;
+            h[5] = (outs[0] - outs[1] + outs[2] - outs[3] - outs[4] + outs[5] - outs[6] + outs[7]) * 0.353553f;
+            h[6] = (outs[0] + outs[1] - outs[2] - outs[3] - outs[4] - outs[5] + outs[6] + outs[7]) * 0.353553f;
+            h[7] = (outs[0] - outs[1] - outs[2] + outs[3] - outs[4] + outs[5] + outs[6] - outs[7]) * 0.353553f;
+
+            // Écriture dans les délais
+            for (int i = 0; i < 8; ++i) {
+                dl[i][(size_t)idx[i]] = inMono * 0.5f + h[i] * 0.85f;
+                idx[i] = (idx[i] + 1) % dl[i].size();
+            }
+
+            // Stéréo (Gauche/Droite)
+            L[n] = outMono * 0.4f;
+            R[n] = outMono * 0.4f;
+        }
+    }
+
+    float size = 0.5f;
+    float damp = 0.5f;
+private:
+    double fs = 44100.0;
+    std::vector<float> dl[8];
+    float lp[8] = { 0.0f };
+    int idx[8] = { 0 };
+    float lfoPhase[8] = { 0.0f };
+    float lfoInc[8] = { 0.0f };
+};
+
 class Proc : public AudioProcessor {
 public:
   Proc() : AudioProcessor(BusesProperties().withOutput("Out", AudioChannelSet::stereo(), true)), apvts(*this, nullptr, "ST", layout()) {
@@ -450,14 +531,31 @@ private:
       else if (dMd == 5) { float t1 = rdl(0, jlimit(32.f, hiDs, tL * .75f)), t2 = rdl(1, jlimit(32.f, hiDs, tR * .5f)); oL = .6f * yL + .4f * t1 + .25f * t2; oR = .6f * yR + .4f * t2 + .25f * t1; }
       dfl[0] += aT * (fL - dfl[0]); dfl[1] += aT * (fR - dfl[1]); float gL = dfl[0], gR = dfl[1];
       if (dMd == 4) { dhp[0] += aH * (gL - dhp[0]); dhp[1] += aH * (gR - dhp[1]); gL -= dhp[0]; gR -= dhp[1]; }
-      if (dMd == 3 || dMd == 4) { gL = ft(gL * 1.7f) * .6f; gR = ft(gR * 1.7f) * .6f; }
+      // (Suppression de la saturation de l'écho pour un rendu propre)
       float inL = L[i], inR = R[i]; if (dMd == 2) inL = inR = .5f * (inL + inR); else if (dMd == 1) { inL = .5f * (inL + inR); inR = 0.f; }   // Ping-Pong: input enters the left line only
       dl[0][(size_t) dw] = jlimit(-1.5f, 1.5f, inL + gL * fb); 
       dl[1][(size_t) dw] = jlimit(-1.5f, 1.5f, inR + gR * fb);
       L[i] += oL * mixD; R[i] += oR * mixD; dw = (dw + 1) % dlSize; }
-    // reverb
-    if (q[K::rMix] > .001f) { Reverb::Parameters rp; rp.roomSize = q[K::rSize]; rp.damping = q[K::rDamp]; rp.wetLevel = q[K::rMix] * .4f; rp.dryLevel = 1.f - .5f * q[K::rMix];   // dry level compensated: the global level no longer rises with Mix rp.width = 1.f; rp.freezeMode = 0.f;
-      rev.setParameters(rp); rev.processStereo(L, R, n); }
+        // reverb (FDN)
+    if (q[K::rMix] > .001f) { 
+      rev.size = q[K::rSize];
+      rev.damp = q[K::rDamp];
+      float mix = q[K::rMix];
+      float dryGain = std::cos(mix * MathConstants<float>::halfPi);
+      float wetGain = std::sin(mix * MathConstants<float>::halfPi);
+      
+      int blockSize = 512;
+      float wetL[512], wetR[512];
+      for (int i = 0; i < n; i += blockSize) {
+          int len = jmin(blockSize, n - i);
+          for (int j = 0; j < len; ++j) { wetL[j] = L[i + j]; wetR[j] = R[i + j]; }
+          rev.process(wetL, wetR, len);
+          for (int j = 0; j < len; ++j) {
+              L[i + j] = (L[i + j] * dryGain) + (wetL[j] * wetGain * 1.5f);
+              R[i + j] = (R[i + j] * dryGain) + (wetR[j] * wetGain * 1.5f);
+          }
+      }
+    }
     b.applyGain(q[K::mst]);
     if (meterReset.exchange(false)) lm.reset();
     auto guard = [](float x) { float a = std::abs(x); if (a > .85f) { float y = .85f + .15f * std::tanh((a - .85f) / .15f); return x < 0.f ? -y : y; } return x; };
