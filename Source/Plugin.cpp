@@ -831,8 +831,6 @@ public:
   Panel(Proc& p) : pr(p) {
     setLookAndFeel(&lf);
     logo = ImageCache::getFromMemory(BinaryData::logo_png, BinaryData::logo_pngSize);
-    chassisImg = ImageCache::getFromMemory(BinaryData::chassis_jpg, BinaryData::chassis_jpgSize);
-    woodT = ImageCache::getFromMemory(BinaryData::wood_top_jpg, BinaryData::wood_top_jpgSize); woodB = ImageCache::getFromMemory(BinaryData::wood_bottom_jpg, BinaryData::wood_bottom_jpgSize);
     for (auto& d : kP) ids.push_back(d.id);
     for (auto* x : kX) ids.push_back(x);
     for (auto& d : kP) {
