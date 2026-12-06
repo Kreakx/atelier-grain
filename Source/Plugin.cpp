@@ -431,6 +431,7 @@ private:
     if (eqOn) for (int c = 0; c < 2; ++c) { float* d = b.getWritePointer(c);
       for (int i = 0; i < n; ++i) { float x = d[i]; for (int bnd = 0; bnd < 6; ++bnd) if (eqB[bnd]) x = eq[c][bnd].process(x); d[i] = x; } }
     // echo (tempo-synced) - 6 modes: Stereo, Ping-Pong, Mono, Tape, Dub, Multi-Tap
+    float fb = q[K::dFb], mixD = q[K::dMix], aT = 1.f - std::exp(-MathConstants<float>::twoPi * 500.f * std::pow(32.f, q[K::dTone]) / F);
     float echoDryGain = std::cos(mixD * MathConstants<float>::halfPi);
     float echoWetGain = std::sin(mixD * MathConstants<float>::halfPi);
     float aH = 1.f - std::exp(-MathConstants<float>::twoPi * 180.f / F), sm = dMd == 4 ? .0004f : .002f, hiDs = (float) dlSize - 4.f;
